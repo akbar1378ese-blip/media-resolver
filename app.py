@@ -77,6 +77,7 @@ def ydl_opts(quality: str, audio: bool, outtmpl: str | None = None) -> dict:
         "merge_output_format": "mp4",
         "restrictfilenames": False,
         "http_headers": {"User-Agent": UA},
+        "extractor_args": {"youtube": {"player_client": ["android", "web"]}},
     }
     if outtmpl:
         opts["outtmpl"] = outtmpl
@@ -86,11 +87,6 @@ def ydl_opts(quality: str, audio: bool, outtmpl: str | None = None) -> dict:
             "preferredcodec": "mp3",
             "preferredquality": "192",
         }]
-    try:
-        from yt_dlp.networking.impersonate import ImpersonateTarget  # noqa: F401
-        opts["impersonate"] = "chrome"
-    except Exception:
-        pass
     return opts
 
 
@@ -141,7 +137,17 @@ def prepare():
         with YoutubeDL(ydl_opts(quality, audio)) as ydl:
             info = ydl.extract_info(url, download=False)
     except Exception as e:  # noqa: BLE001
-        return jsonify(ok=False, error=str(e)[:400]), 502
+        msg = str(e) or repr(e)
+        # retry once without fancy extractor args
+        try:
+            opts = ydl_opts(quality, audio)
+            opts.pop("extractor_args", None)
+            opts["format"] = "b[height<=720]+ba/b/best" if not audio else "ba/b"
+            with YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(url, download=False)
+        except Exception as e2:
+            msg2 = str(e2) or repr(e2)
+            return jsonify(ok=False, error=(msg2 or msg)[:400]), 502
 
     if not info:
         return jsonify(ok=False, error="no info"), 502
@@ -208,11 +214,30 @@ def dl():
         if not os.path.exists(path):
             files = [f for f in os.listdir(folder) if not f.endswith(".part")]
             if not files:
-                raise RuntimeError("چیزی دانلود نشد")
+                raise RuntimeError("nothing downloaded")
             path = os.path.join(folder, files[0])
     except Exception as e:  # noqa: BLE001
+        # one retry with simpler options
         shutil.rmtree(folder, ignore_errors=True)
-        return jsonify(ok=False, error=str(e)[:400]), 502
+        folder = tempfile.mkdtemp(dir=WORK)
+        outtmpl = os.path.join(folder, "media.%(ext)s")
+        try:
+            opts = ydl_opts(quality, audio, outtmpl)
+            opts.pop("extractor_args", None)
+            opts["format"] = "b[height<=720]+ba/b/best" if not audio else "ba/b"
+            with YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(url, download=True)
+                path = ydl.prepare_filename(info)
+            if audio:
+                path = os.path.splitext(path)[0] + ".mp3"
+            if not os.path.exists(path):
+                files = [f for f in os.listdir(folder) if not f.endswith(".part")]
+                if not files:
+                    raise RuntimeError("nothing downloaded")
+                path = os.path.join(folder, files[0])
+        except Exception as e2:
+            shutil.rmtree(folder, ignore_errors=True)
+            return jsonify(ok=False, error=(str(e2) or repr(e2))[:400]), 502
 
     size = os.path.getsize(path)
     if size > MAX_BYTES:
