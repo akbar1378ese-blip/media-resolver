@@ -53,8 +53,10 @@ def authorised() -> bool:
 
 def public_base() -> str:
     if PUBLIC_URL:
-        return PUBLIC_URL
-    return request.host_url.rstrip("/")
+        return PUBLIC_URL.rstrip("/")
+    proto = (request.headers.get("X-Forwarded-Proto") or "https").split(",")[0].strip()
+    host = request.headers.get("Host") or request.host
+    return f"{proto}://{host}".rstrip("/")
 
 
 def ydl_opts(quality: str, audio: bool, outtmpl: str | None = None) -> dict:
