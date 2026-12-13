@@ -33,10 +33,10 @@ os.makedirs(WORK, exist_ok=True)
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36")
 
-# hosts whose CDN links are not IP-locked -> Telegram can grab them directly
+# hosts whose CDN links are not IP-locked AND are reliably muxed (video+audio).
+# Instagram/Facebook CDN mp4s are often video-only DASH fragments; those must be
+# proxied through /dl so yt-dlp+ffmpeg can merge audio+video.
 DIRECT_HOSTS = (
-    "cdninstagram.com",
-    "fbcdn.net",
     "video.twimg.com",
     "pbs.twimg.com",
     "pinimg.com",
@@ -81,10 +81,16 @@ def ydl_opts(quality: str, audio: bool, outtmpl: str | None = None) -> dict:
         "http_headers": {"User-Agent": UA},
         "extractor_args": {
             "youtube": {
-                "player_client": ["ios", "android", "tv_embedded", "web_creator"],
+                "player_client": ["ios", "android", "tv_embedded", "web_creator", "mweb"],
             }
         },
     }
+    proxy = os.environ.get("YTDLP_PROXY") or os.environ.get("HTTPS_PROXY") or os.environ.get("HTTP_PROXY")
+    if proxy:
+        opts["proxy"] = proxy
+    cookiefile = os.environ.get("COOKIE_FILE")
+    if cookiefile and os.path.exists(cookiefile):
+        opts["cookiefile"] = cookiefile
     if outtmpl:
         opts["outtmpl"] = outtmpl
     if audio:
@@ -96,28 +102,37 @@ def ydl_opts(quality: str, audio: bool, outtmpl: str | None = None) -> dict:
     return opts
 
 
+def _has(v, bad=("none",)):
+    return v not in (None, "", *bad)
+
+
 def pick_best(formats: list, audio: bool):
     """Pick the best muxed (or audio) format we can hand to Telegram."""
     if not formats:
         return None
     if audio:
-        cands = [f for f in formats if f.get("acodec") not in (None, "none") and f.get("vcodec") == "none"]
-        cands.sort(key=lambda f: f.get("abr") or 0, reverse=True)
+        cands = [f for f in formats if _has(f.get("acodec")) and not _has(f.get("vcodec"))]
+        cands.sort(key=lambda f: f.get("abr") or f.get("tbr") or 0, reverse=True)
         return cands[0] if cands else None
 
     muxed = [f for f in formats
-             if f.get("vcodec") not in (None, "none") and f.get("acodec") not in (None, "none")
+             if _has(f.get("vcodec")) and _has(f.get("acodec"))
              and f.get("ext") in ("mp4", "webm", "m4a")]
     if muxed:
         muxed.sort(key=lambda f: (f.get("height") or 0, f.get("tbr") or 0), reverse=True)
-        # prefer the largest one that fits telegram limits when size is known
         for f in muxed:
             size = f.get("filesize") or f.get("filesize_approx") or 0
             if not size or size <= MAX_BYTES:
                 return f
         return muxed[-1]
 
-    video = [f for f in formats if f.get("vcodec") not in (None, "none")]
+    # no confirmed muxed stream: prefer progressive/unknown mp4 (instagram-style)
+    progressive = [f for f in formats if (f.get("ext") in ("mp4", "m4a")) and not str(f.get("format_id", "")).startswith("dash-")]
+    if progressive:
+        progressive.sort(key=lambda f: (f.get("height") or 0, f.get("tbr") or 0), reverse=True)
+        return progressive[0]
+
+    video = [f for f in formats if _has(f.get("vcodec"))]
     if video:
         video.sort(key=lambda f: (f.get("height") or 0, f.get("tbr") or 0), reverse=True)
         return video[0]
