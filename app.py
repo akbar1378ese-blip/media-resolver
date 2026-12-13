@@ -206,6 +206,8 @@ def prepare():
         ok=True,
         kind="audio" if audio else "video",
         title=title,
+        description=(info.get("description") or "")[:500],
+        uploader=info.get("uploader") or info.get("channel") or "",
         thumb=thumb,
         duration=info.get("duration"),
         direct=direct,
