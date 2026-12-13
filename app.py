@@ -72,14 +72,18 @@ def ydl_opts(quality: str, audio: bool, outtmpl: str | None = None) -> dict:
         "noplaylist": True,
         "nocheckcertificate": True,
         "geo_bypass": True,
-        "retries": 3,
-        "fragment_retries": 3,
+        "retries": 2,
+        "fragment_retries": 2,
         "socket_timeout": 30,
         "format": fmt,
         "merge_output_format": "mp4",
         "restrictfilenames": False,
         "http_headers": {"User-Agent": UA},
-        "extractor_args": {"youtube": {"player_client": ["android", "web"]}},
+        "extractor_args": {
+            "youtube": {
+                "player_client": ["ios", "android", "tv_embedded", "web_creator"],
+            }
+        },
     }
     if outtmpl:
         opts["outtmpl"] = outtmpl
