@@ -88,7 +88,8 @@ def ydl_opts(quality: str, audio: bool, outtmpl: str | None = None) -> dict:
         },
     }
     proxy = os.environ.get("YTDLP_PROXY") or os.environ.get("HTTPS_PROXY") or os.environ.get("HTTP_PROXY")
-    if proxy:
+    # proxy is applied by callers only when needed (e.g. YouTube) to avoid slowing Instagram
+    if proxy and os.environ.get("YTDLP_PROXY_ALL") == "1":
         opts["proxy"] = proxy
     cookiefile = os.environ.get("COOKIE_FILE")
     if cookiefile and os.path.exists(cookiefile):
@@ -101,6 +102,19 @@ def ydl_opts(quality: str, audio: bool, outtmpl: str | None = None) -> dict:
             "preferredcodec": "mp3",
             "preferredquality": "192",
         }]
+    return opts
+
+
+def _is_youtube(url: str) -> bool:
+    u = (url or "").lower()
+    return "youtube.com" in u or "youtu.be" in u or u.startswith("ytsearch")
+
+
+def _apply_proxy(opts: dict, url: str) -> dict:
+    proxy = os.environ.get("YTDLP_PROXY") or os.environ.get("HTTPS_PROXY") or os.environ.get("HTTP_PROXY")
+    # Only proxy YouTube (bot-check on datacenter IPs). Never proxy Instagram/others.
+    if proxy and _is_youtube(url):
+        opts["proxy"] = proxy
     return opts
 
 
@@ -161,7 +175,7 @@ def prepare():
             return ydl.extract_info(url, download=False)
 
     try:
-        info = _extract(ydl_opts(quality, audio))
+        info = _extract(_apply_proxy(ydl_opts(quality, audio), url))
     except Exception as e:  # noqa: BLE001
         msg = str(e) or repr(e)
         tried = [msg]
@@ -170,7 +184,7 @@ def prepare():
         if "Sign in" in msg or "bot" in msg.lower() or "cookies" in msg.lower():
             for clients in (["android_music"], ["tv"], ["web_embedded"]):
                 try:
-                    opts = ydl_opts(quality, audio)
+                    opts = _apply_proxy(ydl_opts(quality, audio), url)
                     opts.setdefault("extractor_args", {}).setdefault("youtube", {})["player_client"] = clients
                     info = _extract(opts)
                     break
@@ -178,7 +192,7 @@ def prepare():
                     tried.append(str(e2) or repr(e2))
         if info is None:
             try:
-                opts = ydl_opts(quality, audio)
+                opts = _apply_proxy(ydl_opts(quality, audio), url)
                 opts.pop("extractor_args", None)
                 opts["format"] = "b[height<=720]+ba/b/best" if not audio else "ba/b"
                 info = _extract(opts)
@@ -253,7 +267,7 @@ def recognize():
     folder = tempfile.mkdtemp(dir=WORK)
     outtmpl = os.path.join(folder, "src.%(ext)s")
     try:
-        opts = ydl_opts("720", True, outtmpl)
+        opts = _apply_proxy(ydl_opts("720", True, outtmpl), url)
         # prefer short download; still need a real file for shazam
         with YoutubeDL(opts) as ydl:
             info = ydl.extract_info(url, download=True)
@@ -322,7 +336,7 @@ def dl():
     folder = tempfile.mkdtemp(dir=WORK)
     outtmpl = os.path.join(folder, "media.%(ext)s")
     try:
-        with YoutubeDL(ydl_opts(quality, audio, outtmpl)) as ydl:
+        with YoutubeDL(_apply_proxy(ydl_opts(quality, audio, outtmpl), url)) as ydl:
             info = ydl.extract_info(url, download=True)
             path = ydl.prepare_filename(info)
         if audio:
@@ -338,7 +352,7 @@ def dl():
         folder = tempfile.mkdtemp(dir=WORK)
         outtmpl = os.path.join(folder, "media.%(ext)s")
         try:
-            opts = ydl_opts(quality, audio, outtmpl)
+            opts = _apply_proxy(ydl_opts(quality, audio, outtmpl), url)
             opts.pop("extractor_args", None)
             opts["format"] = "b[height<=720]+ba/b/best" if not audio else "ba/b"
             with YoutubeDL(opts) as ydl:
