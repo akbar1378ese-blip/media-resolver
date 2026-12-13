@@ -156,21 +156,35 @@ def prepare():
     quality = request.args.get("q") or "720"
     audio = request.args.get("audio") == "1"
 
+    def _extract(opts):
+        with YoutubeDL(opts) as ydl:
+            return ydl.extract_info(url, download=False)
+
     try:
-        with YoutubeDL(ydl_opts(quality, audio)) as ydl:
-            info = ydl.extract_info(url, download=False)
+        info = _extract(ydl_opts(quality, audio))
     except Exception as e:  # noqa: BLE001
         msg = str(e) or repr(e)
-        # retry once without fancy extractor args
-        try:
-            opts = ydl_opts(quality, audio)
-            opts.pop("extractor_args", None)
-            opts["format"] = "b[height<=720]+ba/b/best" if not audio else "ba/b"
-            with YoutubeDL(opts) as ydl:
-                info = ydl.extract_info(url, download=False)
-        except Exception as e2:
-            msg2 = str(e2) or repr(e2)
-            return jsonify(ok=False, error=(msg2 or msg)[:400]), 502
+        tried = [msg]
+        info = None
+        # bot-check / sign-in -> try alternate youtube clients
+        if "Sign in" in msg or "bot" in msg.lower() or "cookies" in msg.lower():
+            for clients in (["android_music"], ["tv"], ["web_embedded"]):
+                try:
+                    opts = ydl_opts(quality, audio)
+                    opts.setdefault("extractor_args", {}).setdefault("youtube", {})["player_client"] = clients
+                    info = _extract(opts)
+                    break
+                except Exception as e2:
+                    tried.append(str(e2) or repr(e2))
+        if info is None:
+            try:
+                opts = ydl_opts(quality, audio)
+                opts.pop("extractor_args", None)
+                opts["format"] = "b[height<=720]+ba/b/best" if not audio else "ba/b"
+                info = _extract(opts)
+            except Exception as e2:
+                tried.append(str(e2) or repr(e2))
+                return jsonify(ok=False, error=(tried[-1] or tried[0])[:400]), 502
 
     if not info:
         return jsonify(ok=False, error="no info"), 502
