@@ -180,9 +180,15 @@ def prepare():
         msg = str(e) or repr(e)
         tried = [msg]
         info = None
+        is_botcheck = "Sign in" in msg or "bot" in msg.lower() or "cookies" in msg.lower()
+        has_proxy = bool(os.environ.get("YTDLP_PROXY") or os.environ.get("HTTPS_PROXY") or os.environ.get("HTTP_PROXY"))
+        has_cookies = bool(os.environ.get("COOKIE_FILE"))
+        # bot-check on datacenter IP without proxy/cookies: fail fast (retries won't help)
+        if is_botcheck and _is_youtube(url) and not has_proxy and not has_cookies:
+            return jsonify(ok=False, error=("YouTube bot-check on server IP (no proxy/cookies). " + (tried[-1] or ""))[:400]), 502
         # bot-check / sign-in -> try alternate youtube clients
-        if "Sign in" in msg or "bot" in msg.lower() or "cookies" in msg.lower():
-            for clients in (["android_music"], ["tv"], ["web_embedded"]):
+        if is_botcheck:
+            for clients in (["android_music"], ["tv"]):
                 try:
                     opts = _apply_proxy(ydl_opts(quality, audio), url)
                     opts.setdefault("extractor_args", {}).setdefault("youtube", {})["player_client"] = clients
