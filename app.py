@@ -1,0 +1,233 @@
+"""
+media-resolver — tiny yt-dlp HTTP service for the Telegram bot.
+
+Endpoints (all require ?key= or x-api-key):
+  GET /                      -> health
+  GET /prepare?url=&q=&audio= -> JSON {ok, title, thumb, kind, stream, direct}
+  GET /dl?url=&q=&audio=      -> the media file itself (range requests supported)
+
+The bot calls /prepare to get metadata + a ready-to-send URL, and hands the
+returned URL to Telegram. For Instagram / X / Pinterest the direct CDN link is
+returned (Telegram can fetch it), everything else is proxied through /dl.
+"""
+
+import os
+import re
+import json
+import shutil
+import tempfile
+import threading
+from urllib.parse import quote
+
+from flask import Flask, request, jsonify, send_file, abort
+
+from yt_dlp import YoutubeDL
+
+app = Flask(__name__)
+
+KEY = os.environ.get("RESOLVER_KEY", "").strip()
+PUBLIC_URL = (os.environ.get("PUBLIC_URL") or "").rstrip("/")
+WORK = "/tmp/ytdl"
+os.makedirs(WORK, exist_ok=True)
+
+UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36")
+
+# hosts whose CDN links are not IP-locked -> Telegram can grab them directly
+DIRECT_HOSTS = (
+    "cdninstagram.com",
+    "fbcdn.net",
+    "video.twimg.com",
+    "pbs.twimg.com",
+    "pinimg.com",
+)
+
+MAX_BYTES = 48 * 1024 * 1024  # telegram bot api upload ceiling (50 MB)
+
+
+def authorised() -> bool:
+    if not KEY:
+        return True
+    return request.headers.get("x-api-key") == KEY or request.args.get("key") == KEY
+
+
+def public_base() -> str:
+    if PUBLIC_URL:
+        return PUBLIC_URL
+    return request.host_url.rstrip("/")
+
+
+def ydl_opts(quality: str, audio: bool, outtmpl: str | None = None) -> dict:
+    q = re.sub(r"\D", "", quality or "") or "720"
+    if audio:
+        fmt = "ba/b"
+    else:
+        fmt = (f"bv*[height<={q}]+ba/b[height<={q}]/bv*[height<={q}]+ba/b")
+
+    opts: dict = {
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+        "nocheckcertificate": True,
+        "geo_bypass": True,
+        "retries": 3,
+        "fragment_retries": 3,
+        "socket_timeout": 30,
+        "format": fmt,
+        "merge_output_format": "mp4",
+        "restrictfilenames": False,
+        "http_headers": {"User-Agent": UA},
+    }
+    if outtmpl:
+        opts["outtmpl"] = outtmpl
+    if audio:
+        opts["postprocessors"] = [{
+            "key": "FFmpegExtractAudio",
+            "preferredcodec": "mp3",
+            "preferredquality": "192",
+        }]
+    try:
+        from yt_dlp.networking.impersonate import ImpersonateTarget  # noqa: F401
+        opts["impersonate"] = "chrome"
+    except Exception:
+        pass
+    return opts
+
+
+def pick_best(formats: list, audio: bool):
+    """Pick the best muxed (or audio) format we can hand to Telegram."""
+    if not formats:
+        return None
+    if audio:
+        cands = [f for f in formats if f.get("acodec") not in (None, "none") and f.get("vcodec") == "none"]
+        cands.sort(key=lambda f: f.get("abr") or 0, reverse=True)
+        return cands[0] if cands else None
+
+    muxed = [f for f in formats
+             if f.get("vcodec") not in (None, "none") and f.get("acodec") not in (None, "none")
+             and f.get("ext") in ("mp4", "webm", "m4a")]
+    if muxed:
+        muxed.sort(key=lambda f: (f.get("height") or 0, f.get("tbr") or 0), reverse=True)
+        # prefer the largest one that fits telegram limits when size is known
+        for f in muxed:
+            size = f.get("filesize") or f.get("filesize_approx") or 0
+            if not size or size <= MAX_BYTES:
+                return f
+        return muxed[-1]
+
+    video = [f for f in formats if f.get("vcodec") not in (None, "none")]
+    if video:
+        video.sort(key=lambda f: (f.get("height") or 0, f.get("tbr") or 0), reverse=True)
+        return video[0]
+    return formats[-1]
+
+
+@app.get("/")
+def health():
+    return jsonify(ok=True, service="media-resolver", auth=bool(KEY), base=public_base())
+
+
+@app.get("/prepare")
+def prepare():
+    if not authorised():
+        abort(403)
+    url = (request.args.get("url") or "").strip()
+    if not url:
+        return jsonify(ok=False, error="url required"), 400
+    quality = request.args.get("q") or "720"
+    audio = request.args.get("audio") == "1"
+
+    try:
+        with YoutubeDL(ydl_opts(quality, audio)) as ydl:
+            info = ydl.extract_info(url, download=False)
+    except Exception as e:  # noqa: BLE001
+        return jsonify(ok=False, error=str(e)[:400]), 502
+
+    if not info:
+        return jsonify(ok=False, error="no info"), 502
+    if info.get("_type") == "playlist" and info.get("entries"):
+        entries = [e for e in info["entries"] if e]
+        if not entries:
+            return jsonify(ok=False, error="empty playlist"), 502
+        info = entries[0]
+
+    title = info.get("title") or info.get("description") or "media"
+    thumb = info.get("thumbnail")
+    ext = (info.get("ext") or "").lower()
+
+    # photo / slideshow post
+    if not audio and ext in ("jpg", "jpeg", "png", "webp"):
+        direct = info.get("url")
+        if direct:
+            return jsonify(ok=True, kind="photo", title=title, thumb=thumb, direct=direct, items=[direct])
+
+    best = pick_best(info.get("formats") or [], audio)
+    direct = None
+    if best:
+        direct = best.get("url")
+        if direct and not any(h in direct for h in DIRECT_HOSTS):
+            direct = None  # IP locked, must proxy
+
+    proxy = f"{public_base()}/dl?url={quote(url, safe='')}&q={quality}&audio={1 if audio else 0}"
+    if KEY:
+        proxy += f"&key={quote(KEY, safe='')}"
+
+    if audio and not (info.get("formats") or []):
+        pass
+
+    return jsonify(
+        ok=True,
+        kind="audio" if audio else "video",
+        title=title,
+        thumb=thumb,
+        duration=info.get("duration"),
+        direct=direct,
+        stream=proxy,
+        height=(best or {}).get("height"),
+    )
+
+
+@app.get("/dl")
+def dl():
+    if not authorised():
+        abort(403)
+    url = (request.args.get("url") or "").strip()
+    if not url:
+        return jsonify(ok=False, error="url required"), 400
+    quality = request.args.get("q") or "720"
+    audio = request.args.get("audio") == "1"
+
+    folder = tempfile.mkdtemp(dir=WORK)
+    outtmpl = os.path.join(folder, "media.%(ext)s")
+    try:
+        with YoutubeDL(ydl_opts(quality, audio, outtmpl)) as ydl:
+            info = ydl.extract_info(url, download=True)
+            path = ydl.prepare_filename(info)
+        if audio:
+            path = os.path.splitext(path)[0] + ".mp3"
+        if not os.path.exists(path):
+            files = [f for f in os.listdir(folder) if not f.endswith(".part")]
+            if not files:
+                raise RuntimeError("چیزی دانلود نشد")
+            path = os.path.join(folder, files[0])
+    except Exception as e:  # noqa: BLE001
+        shutil.rmtree(folder, ignore_errors=True)
+        return jsonify(ok=False, error=str(e)[:400]), 502
+
+    size = os.path.getsize(path)
+    if size > MAX_BYTES:
+        shutil.rmtree(folder, ignore_errors=True)
+        return jsonify(ok=False, error=f"file too big ({size // 1048576}MB)"), 413
+
+    ext = os.path.splitext(path)[1].lstrip(".")
+    name = re.sub(r"[^\w\-. \u0600-\u06FF]", "_", (info.get("title") or "media"))[:60]
+    mimetype = "audio/mpeg" if audio or ext == "mp3" else "video/mp4"
+
+    threading.Timer(180, lambda: shutil.rmtree(folder, ignore_errors=True)).start()
+    return send_file(path, mimetype=mimetype, as_attachment=False,
+                     download_name=f"{name}.{ext}", conditional=True)
+
+
+if __name__ == "__main__":
+    port = int(os.environ.get("PORT", "8080"))
+    app.run(host="0.0.0.0", port=port, threaded=True)
