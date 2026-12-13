@@ -17,6 +17,8 @@ import json
 import shutil
 import tempfile
 import threading
+import subprocess
+import asyncio
 from urllib.parse import quote
 
 from flask import Flask, request, jsonify, send_file, abort
@@ -214,6 +216,83 @@ def prepare():
         stream=proxy,
         height=(best or {}).get("height"),
     )
+
+
+def _trim_audio(src: str, dst: str, seconds: int = 45) -> str:
+    cmd = [
+        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+        "-i", src, "-t", str(seconds), "-vn", "-ac", "1", "-ar", "44100",
+        "-b:a", "96k", dst,
+    ]
+    subprocess.run(cmd, check=True, timeout=60)
+    return dst
+
+
+@app.get("/recognize")
+def recognize():
+    if not authorised():
+        abort(403)
+    url = (request.args.get("url") or "").strip()
+    if not url:
+        return jsonify(ok=False, error="url required"), 400
+
+    folder = tempfile.mkdtemp(dir=WORK)
+    outtmpl = os.path.join(folder, "src.%(ext)s")
+    try:
+        opts = ydl_opts("720", True, outtmpl)
+        # prefer short download; still need a real file for shazam
+        with YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url, download=True)
+            path = ydl.prepare_filename(info)
+        # postprocessor may have produced mp3
+        mp3 = os.path.splitext(path)[0] + ".mp3"
+        if os.path.exists(mp3):
+            path = mp3
+        if not os.path.exists(path):
+            files = [f for f in os.listdir(folder) if not f.endswith(".part")]
+            if not files:
+                raise RuntimeError("nothing downloaded")
+            path = os.path.join(folder, files[0])
+
+        sample = os.path.join(folder, "sample.mp3")
+        _trim_audio(path, sample, seconds=45)
+
+        from shazamio import Shazam
+
+        async def _rec():
+            shazam = Shazam()
+            return await shazam.recognize(sample)
+
+        try:
+            loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(loop)
+            result = loop.run_until_complete(_rec())
+        finally:
+            try:
+                loop.close()
+            except Exception:
+                pass
+
+        track = (result or {}).get("track") or {}
+        title = track.get("title")
+        artist = track.get("subtitle")
+        if not title:
+            return jsonify(ok=False, error="not recognized", raw=(result or {})), 404
+
+        images = track.get("images") or {}
+        share = track.get("share") or {}
+        return jsonify(
+            ok=True,
+            title=title,
+            artist=artist,
+            cover=images.get("coverart") or images.get("background"),
+            shazam_url=share.get("href"),
+            isrc=track.get("isrc"),
+        )
+    except Exception as e:  # noqa: BLE001
+        return jsonify(ok=False, error=(str(e) or repr(e))[:400]), 502
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
 
 
 @app.get("/dl")
